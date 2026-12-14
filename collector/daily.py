@@ -4,9 +4,48 @@ Left out because the database doesn't record them: pushes that failed, and devic
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 
+from .db import Db
 from .health import ZERO_OK
 from .normalize import IST
 from .telegram import esc, send
+
+
+def _load_events(db, since: datetime) -> list[dict]:
+    if isinstance(db, Db):
+        s_iso = since.isoformat()
+        return db.select_all(
+            "events",
+            select="status,sources,first_seen_at,updated_at",
+            **{"or": f"(status.eq.open,updated_at.gte.{s_iso},first_seen_at.gte.{s_iso})"},
+        )
+    return db.select_all("events", select="status,sources,first_seen_at,updated_at")
+
+
+def _exact_count(db: Db, **filters) -> int | None:
+    """Count devices via Content-Range header instead of downloading every device row."""
+    r = db._request(
+        "GET",
+        "/devices",
+        params={"select": "id", **filters},
+        headers={"Prefer": "count=exact", "Range-Unit": "items", "Range": "0-0"},
+    )
+    r.raise_for_status()
+    cr = r.headers.get("content-range", "")
+    if "/" in cr:
+        total = cr.rsplit("/", 1)[-1]
+        if total.isdigit():
+            return int(total)
+    return None
+
+
+def _device_counts(db) -> tuple[int, int]:
+    if isinstance(db, Db):
+        total = _exact_count(db)
+        alerts = _exact_count(db, alerts_enabled="is.true")
+        if total is not None and alerts is not None:
+            return total, alerts
+    devices = db.select_all("devices", select="alerts_enabled")
+    return len(devices), sum(1 for d in devices if d["alerts_enabled"])
 
 
 def build(db, now: datetime, excluded: int) -> str:
@@ -32,14 +71,14 @@ def build(db, now: datetime, excluded: int) -> str:
     failed = sum(1 for rs in per.values() for r in rs if r["error_text"])
     total_runs = sum(len(rs) for rs in per.values())
 
-    events = db.select_all("events", select="status,sources,first_seen_at,updated_at")
+    events = _load_events(db, since)
     open_ = [e for e in events if e["status"] == "open"]
     if not open_:
         issues.append("Ek bhi open hackathon nahi")
     # status changes move updated_at (trigger), and closed/stale rows aren't written again until they reopen
     gone = Counter(e["status"] for e in events if e["status"] != "open" and day(e["updated_at"]))
     pushes = [t for t in db.select_all("push_tickets", select="sent_at", sent_at=f"gte.{since.isoformat()}") if day(t["sent_at"])]
-    devices = db.select_all("devices", select="alerts_enabled")
+    total_devices, alerts_on = _device_counts(db)
     pending = db.select_all("submissions", select="id", status="eq.pending")
     reports = [r for r in db.select_all("reports", select="created_at", created_at=f"gte.{since.isoformat()}") if day(r["created_at"])]
 
@@ -56,7 +95,7 @@ def build(db, now: datetime, excluded: int) -> str:
               f"{gone['closed']} closed, {gone['stale']} stale",
               f"Not-hackathons is run mein rok diye: {excluded}",
               f"Push bheje (24 ghante): {len(pushes)}",
-              f"Devices: {len(devices)}, alerts on: {sum(1 for d in devices if d['alerts_enabled'])}",
+              f"Devices: {total_devices}, alerts on: {alerts_on}",
               # reports have no "handled" state, so the new ones are what can be counted
               f"Queue: {len(pending)} submissions review ke liye, {len(reports)} report (24 ghante)", ""]
     lines += (["⚠️ Dekhna hai:"] + [f"• {i}" for i in issues]) if issues else ["✅ Sab theek"]

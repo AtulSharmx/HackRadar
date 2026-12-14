@@ -41,8 +41,14 @@ def entries_in(page: str) -> list[dict]:
     return out
 
 
+def _is_ignored_host(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    # Exact host check prevents dev.events.<attacker> or ?ref=dev.events bypasses.
+    return any(host == d or host.endswith(f".{d}") for d in _NOT_OFFICIAL)
+
+
 def official_link(page: str) -> str | None:
-    return next((u for u in _OFFICIAL.findall(page) if not any(x in u for x in _NOT_OFFICIAL)), None)
+    return next((u for u in _OFFICIAL.findall(page) if not _is_ignored_host(u)), None)
 
 
 def _wanted(entry: dict) -> bool:

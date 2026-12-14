@@ -335,10 +335,11 @@ def test_fetching_through_supabase_keeps_the_query_in_the_url(monkeypatch):
         def json(self):
             return [{"status": 200, "content_type": "text/html", "body": "x"}]
 
-    monkeypatch.setattr(http_client.httpx, "post", lambda url, **k: sent.update(k["json"]) or Reply())
     client = http_client.Client()
+    monkeypatch.setattr(client._sb_http, "post", lambda url, **k: sent.update(k["json"]) or Reply())
     client.via_supabase = True
     client._get("https://dev.events/hackathons?page=2")
     assert sent["url"] == "https://dev.events/hackathons?page=2"
     client._get("https://example.org/list", params={"page": 3})
     assert sent["url"] == "https://example.org/list?page=3"
+    client.close()

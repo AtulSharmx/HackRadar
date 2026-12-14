@@ -23,7 +23,11 @@ class _Resp:
         self.headers = {"content-type": content_type or ""}
 
     def json(self):
-        return json.loads(self.text)
+        try:
+            return json.loads(self.text)
+        except ValueError as exc:
+            # Treat truncated/corrupt JSON from scraped sites as a soft block for that source.
+            raise Blocked(f"invalid JSON reply: {exc}") from exc
 
     def raise_for_status(self):
         if self.status_code >= 400:
@@ -35,20 +39,37 @@ class Client:
         self.delay = delay
         self.http = httpx.Client(timeout=20, follow_redirects=True,
                                  headers={"User-Agent": config.USER_AGENT})
+        # Reuse TLS pool across Supabase fetch_url RPC calls instead of opening a socket per page.
+        self._sb_http = httpx.Client(timeout=40)
         self._last: dict[str, float] = {}
         self._robots: dict[str, RobotFileParser] = {}
         # GitHub's IPs are blocked by the sources; FETCH_VIA=supabase fetches through the database's
         # fetch_url() (migration 0006). Same User-Agent, same robots check, same delays.
         self.via_supabase = os.environ.get("FETCH_VIA") == "supabase"
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self) -> None:
+        self.http.close()
+        self._sb_http.close()
+
+    def _sb_headers(self) -> dict[str, str]:
+        key = config.SUPABASE_SERVICE_ROLE_KEY
+        return {"apikey": key, "Authorization": f"Bearer {key}"}
+
     def _get(self, url: str, params=None):
         if not self.via_supabase:
             return self.http.get(url, params=params)
         full = str(httpx.URL(url, params=params)) if params else url   # params=None would wipe a ?page=2 in the url
-        key = config.SUPABASE_SERVICE_ROLE_KEY
-        r = httpx.post(f"{config.SUPABASE_URL.rstrip('/')}/rest/v1/rpc/fetch_url", timeout=40,
-                       headers={"apikey": key, "Authorization": f"Bearer {key}"},
-                       json={"url": full, "user_agent": config.USER_AGENT})
+        r = self._sb_http.post(
+            f"{config.SUPABASE_URL.rstrip('/')}/rest/v1/rpc/fetch_url",
+            headers=self._sb_headers(),
+            json={"url": full, "user_agent": config.USER_AGENT},
+        )
         r.raise_for_status()
         row = r.json()[0]
         return _Resp(row["status"], row["content_type"], row["body"] or "")
@@ -79,10 +100,11 @@ class Client:
     def _post(self, url: str, body: dict):
         if not self.via_supabase:
             return self.http.post(url, json=body)
-        key = config.SUPABASE_SERVICE_ROLE_KEY
-        r = httpx.post(f"{config.SUPABASE_URL.rstrip('/')}/rest/v1/rpc/fetch_url_post", timeout=40,
-                       headers={"apikey": key, "Authorization": f"Bearer {key}"},
-                       json={"url": url, "body": body, "user_agent": config.USER_AGENT})
+        r = self._sb_http.post(
+            f"{config.SUPABASE_URL.rstrip('/')}/rest/v1/rpc/fetch_url_post",
+            headers=self._sb_headers(),
+            json={"url": url, "body": body, "user_agent": config.USER_AGENT},
+        )
         r.raise_for_status()
         row = r.json()[0]
         return _Resp(row["status"], row["content_type"], row["body_text"] or "")
@@ -102,7 +124,10 @@ class Client:
         r = self._send(url, send)
         if "json" not in r.headers.get("content-type", ""):
             raise Blocked(f"non-JSON reply from {urlsplit(url).netloc} (login page or captcha?)")
-        return r.json()
+        try:
+            return r.json()
+        except ValueError as exc:
+            raise Blocked(f"invalid JSON from {urlsplit(url).netloc}") from exc
 
     def _send(self, url: str, send):
         if not self._allowed(url):

@@ -7,46 +7,50 @@
 """
 from datetime import datetime, timezone
 
+from . import config, logger, schemas
+from .db import chunks, pg_in
 from .models import Event
 from .normalize import classify_themes, clean_city, parse_money
 from .telegram import esc, esc_attr, send
 
 name = "community"
-EDITOR = "https://supabase.com/dashboard/project/nxnvgrfgdevrmdklzyfy/editor"
 REASONS = {"wrong_dates": "wrong dates", "wrong_place": "wrong venue/mode", "closed": "already closed",
            "fake": "fake / scam", "duplicate": "duplicate", "other": "other"}
 
 
 def _dt(v):
+    if isinstance(v, datetime):
+        return v
     return datetime.fromisoformat(v) if v else None
 
 
 def to_event(s: dict) -> Event:
-    prize, approx = parse_money(s.get("prize_text"))
-    fee = s.get("fee_amount")
-    city = clean_city(s.get("city"))
+    checked = schemas.SubmissionRecord.model_validate(s)
+    prize, approx = parse_money(checked.prize_text)
+    fee = checked.fee_amount
+    city = clean_city(checked.city)
     return Event(
         source=name,
-        source_event_id=s["id"],
-        source_url=s["registration_url"],
-        title=s["title"],
-        registration_url=s["registration_url"],
-        event_url=s["registration_url"],
-        organizer=s.get("organizer"),
-        mode=s["mode"],
+        source_event_id=checked.id,
+        source_url=checked.registration_url,
+        title=checked.title,
+        registration_url=checked.registration_url,
+        event_url=checked.registration_url,
+        organizer=checked.organizer,
+        mode=checked.mode,
         city=city,
         in_india=True,
         is_open=True,
-        registration_deadline=_dt(s["registration_deadline"]),
-        start_date=_dt(s.get("start_date")),
-        end_date=_dt(s.get("end_date")),
-        themes=[t for t in s.get("themes") or [] if t] or classify_themes(s["title"], []),
+        registration_deadline=_dt(checked.registration_deadline),
+        start_date=_dt(checked.start_date),
+        end_date=_dt(checked.end_date),
+        themes=checked.themes or classify_themes(checked.title, []),
         fee_amount=fee,
         is_paid=(fee > 0) if fee is not None else None,
-        prize_text=s.get("prize_text"),
+        prize_text=checked.prize_text,
         prize_amount_inr=prize,
         prize_approximate=approx,
-        eligibility_text=s.get("eligibility_text"),
+        eligibility_text=checked.eligibility_text,
         source_verified=True,   # the admin checked it before approving
     )
 
@@ -55,16 +59,21 @@ def events(db, now: datetime | None = None) -> list[Event]:
     now = now or datetime.now(timezone.utc)
     rows = db.select_all("submissions", select="*", status="eq.approved",
                          registration_deadline=f"gt.{now.isoformat()}")
-    return [to_event(r) for r in rows]
+    out = []
+    for r in rows:
+        try:
+            out.append(to_event(r))
+        except Exception as exc:
+            logger.warning("invalid_submission_row", submission_id=r.get("id"), error=str(exc))
+    return out
 
 
 LIMIT = 3900   # Telegram allows 4096 characters per message
 
 
 def _mark(db, table, ids):
-    if ids:
-        quoted = ",".join(f'"{i}"' if table == "submissions" else str(i) for i in ids)
-        db.http.patch(f"/{table}", params={"id": f"in.({quoted})"}, json={"notified": True}).raise_for_status()
+    for batch in chunks(ids, 100):
+        db.http.patch(f"/{table}", params={"id": pg_in(batch)}, json={"notified": True}).raise_for_status()
 
 
 def admin_queue(db) -> int:
@@ -78,8 +87,10 @@ def admin_queue(db) -> int:
         return 0
     titles = {}
     if reps:
-        ids = ",".join(sorted({r["event_id"] for r in reps}))
-        titles = {e["id"]: e["title"] for e in db.select_all("events", select="id,title", id=f"in.({ids})")}
+        # Chunk event lookups so large report queues never trigger HTTP 414.
+        for batch in chunks(sorted({r["event_id"] for r in reps if r.get("event_id")}), 100):
+            for e in db.select_all("events", select="id,title", id=pg_in(batch)):
+                titles[e["id"]] = e["title"]
     items = []   # (table, id, html line)
     for s in subs:
         where = "Online" if s["mode"] == "online" else s.get("city") or s["mode"]
@@ -90,8 +101,9 @@ def admin_queue(db) -> int:
         note = f": {esc(r['note'])}" if r.get("note") else ""
         items.append(("reports", r["id"],
                       f"• Report: {esc(titles.get(r['event_id'], 'removed event'))} — {esc(REASONS.get(r['reason'], r['reason']))}{note}"))
+    editor = esc_attr(config.editor_url())
     head = (f"<b>HackRadar: {len(subs)} submission(s) to review, {len(reps)} report(s)</b>\n"
-            f'Approve a submission: set status to approved in <a href="{EDITOR}">submissions</a>.')
+            f'Approve a submission: set status to approved in <a href="{editor}">submissions</a>.')
     done = 0
     while items:
         msg, batch = head, []

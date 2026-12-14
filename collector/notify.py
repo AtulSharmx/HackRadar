@@ -7,15 +7,32 @@ last one (they wait in pending_digest), so the hourly runs still give at most 2 
 Telegram is the admin's console only (B5, plan 7.2): no match or change messages go there.
 Every line is built from the stored event, never from fixed placeholder text.
 """
+import re
 from datetime import datetime, timedelta, timezone
 
 from . import match, push
+from .db import chunks, pg_in
 from .normalize import IST
 
 CHANGE_PUSH_FIELDS = {"registration_deadline", "venue_address", "city"}   # TRD: other changes don't alert
 NEW_CHANNEL, CHANGE_CHANNEL = "new_hackathons", "deadlines"   # Android channels the app creates
 GAP = timedelta(hours=8)   # at most one new-match push per device in this window; 2 gaps outlast the 15 h of 08:00-23:00
 DEFAULT_QUIET = (23 * 60, 8 * 60)   # IST minutes, same defaults as devices.quiet_start_min / quiet_end_min
+
+# Fetch only alert-relevant columns instead of full JSONB rounds/descriptions.
+EVENT_ALERT_COLS = (
+    "id,title,mode,city,lat,lng,location_approximate,themes,fee_amount,is_paid,"
+    "status,trust_label,registration_deadline,eligible_degrees,solo_allowed"
+)
+DEVICE_ALERT_COLS = "id,prefs,alert_filter,lat_rounded,lng_rounded,quiet_start_min,quiet_end_min,alerts_enabled"
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _in_ids(values) -> str:
+    vals = [str(v) for v in values]
+    if all(_SAFE_ID_RE.match(v) for v in vals):
+        return f"in.({','.join(vals)})"
+    return pg_in(vals)
 
 
 def _when(v) -> str:
@@ -95,9 +112,12 @@ def change_message(items: list[tuple[dict, dict]]) -> dict:
 
 
 def _events(db, ids) -> dict:
-    ids, out = sorted(set(ids)), {}
-    for i in range(0, len(ids), 100):   # keep the URL short
-        out.update({e["id"]: e for e in db.select_all("events", select="*", id=f"in.({','.join(ids[i:i + 100])})")})
+    out = {}
+    for batch in chunks(sorted(set(ids)), 100):   # keep the URL short
+        out.update({
+            e["id"]: e
+            for e in db.select_all("events", select=EVENT_ALERT_COLS, id=_in_ids(batch))
+        })
     return out
 
 
@@ -109,7 +129,7 @@ def push_devices(db) -> list[tuple[dict, list[str]]]:
         tokens.setdefault(t["user_id"], []).append(t["expo_push_token"])
     if not tokens:
         return []
-    return [(d, tokens[d["id"]]) for d in db.select_all("devices", select="*", alerts_enabled="is.true")
+    return [(d, tokens[d["id"]]) for d in db.select_all("devices", select=DEVICE_ALERT_COLS, alerts_enabled="is.true")
             if d["id"] in tokens and d.get("prefs")]
 
 
@@ -140,10 +160,14 @@ def push_new_matches(db, new_ids: list[str], now: datetime | None = None) -> int
         both.sort(key=lambda e: (-match.score(e, dev, now)[0], e.get("registration_deadline") or "9999"))
         msg = match_message(both, dev)
         outgoing += [(dev["id"], "new_match", {**msg, "to": t}) for t in tokens]
-    db.post("pending_digest", queue, on_conflict="device_id,event_id")
+
+    # Deliver pushes before clearing pending_digest so a transient Expo outage never drops held matches.
+    accepted = push.deliver(db, outgoing) if outgoing else 0
+    for batch in chunks(queue, 200):
+        db.post("pending_digest", batch, on_conflict="device_id,event_id")
     for dev_id in flushed:
         db.http.delete("/pending_digest", params={"device_id": f"eq.{dev_id}"}).raise_for_status()
-    return push.deliver(db, outgoing) if outgoing else 0
+    return accepted
 
 
 def _push_changes(db, pending: list[dict]) -> int:
@@ -154,7 +178,10 @@ def _push_changes(db, pending: list[dict]) -> int:
     if not ids:
         return 0
     events = _events(db, ids)
-    saved = db.select_all("saved_events", select="device_id,event_id", event_id=f"in.({','.join(sorted(ids))})")
+    saved = []
+    # Chunk PostgREST in.() filters to prevent HTTP 414 URI Too Long.
+    for batch in chunks(sorted(ids), 100):
+        saved.extend(db.select_all("saved_events", select="device_id,event_id", event_id=_in_ids(batch)))
     outgoing = []
     for dev, tokens in devices:
         mine = {s["event_id"] for s in saved if s["device_id"] == dev["id"]}
@@ -179,7 +206,7 @@ def saved_changes(db, now: datetime | None = None) -> int:
     if not pending:
         return 0
     sent = _push_changes(db, pending)
-    r = db.http.patch("/event_changes", params={"id": f"in.({','.join(str(c['id']) for c in pending)})"},
-                      json={"notified": True})
-    r.raise_for_status()
+    for batch in chunks([c["id"] for c in pending], 100):
+        r = db.http.patch("/event_changes", params={"id": pg_in(batch)}, json={"notified": True})
+        r.raise_for_status()
     return sent

@@ -9,6 +9,7 @@ import json
 import re
 from datetime import datetime, timezone
 
+from .. import schemas
 from ..models import Event
 from ..normalize import classify_themes, find_indian_city, parse_date, parse_money, strip_html
 
@@ -19,7 +20,13 @@ _CHUNK = re.compile(r'self\.__next_f\.push\(\[1,"((?:[^"\\]|\\.)*)"\]\)')
 
 
 def events_in(page: str) -> list[dict]:
-    text = "".join(json.loads(f'"{chunk}"') for chunk in _CHUNK.findall(page))
+    chunks = []
+    for chunk in _CHUNK.findall(page):
+        try:
+            chunks.append(json.loads(f'"{chunk}"'))
+        except ValueError:
+            continue
+    text = "".join(chunks)
     at = text.find('"initialEvents":')
     if at < 0:
         raise ValueError("HackIndia page changed: no initialEvents")
@@ -43,8 +50,8 @@ def parse(raw: dict) -> Event:
     tracks = [str(t) for t in raw.get("tracks") or []]
     description = strip_html(raw.get("description"), 300)
     fee = None
-    if raw.get("registration_fee") is not None and raw.get("registration_fee_currency") == "INR":
-        fee = round(float(raw["registration_fee"]))
+    if raw.get("registration_fee_currency") == "INR":
+        fee = schemas.safe_int(raw.get("registration_fee"))
     prize_text = strip_html((raw.get("prize_pool") or "").replace("$$", "$"), 200) or None
     prize, approx = parse_money(prize_text)
     team_min, team_max = raw.get("team_size_min"), raw.get("team_size_max")

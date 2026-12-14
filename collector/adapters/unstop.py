@@ -144,6 +144,9 @@ def enrich(client, events: list[Event], known: dict[str, str | None], limit: int
             todo.append(e)
     done = 0
     for e in todo[:limit]:
+        # Guard against non-numeric IDs before hitting detail endpoint.
+        if not str(e.source_event_id).isdigit():
+            continue
         comp = (client.get_json(DETAIL_URL.format(int(e.source_event_id))).get("data") or {}).get("competition") or {}
         e.perks = _detail_perks(comp)
         e.rounds = parse_rounds(comp)

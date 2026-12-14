@@ -11,6 +11,7 @@ import json
 import re
 from datetime import datetime, timezone
 
+from .. import schemas
 from ..models import Event
 from ..normalize import classify_themes, clean_city, parse_date, strip_html
 
@@ -84,8 +85,8 @@ def parse(raw: dict) -> Event:
     description = strip_html(html.unescape(d.get("description") or ""), 300)
     mode = MODES.get((d.get("eventAttendanceMode") or "").rsplit("/", 1)[-1])
     fee = None
-    if offer.get("price") is not None and offer.get("priceCurrency") == "INR":
-        fee = round(float(offer["price"]))
+    if offer.get("priceCurrency") == "INR":
+        fee = schemas.safe_int(offer.get("price"))
     link = offer.get("url") if str(offer.get("url") or "").startswith("https://") else raw.get("link")
     return Event(
         source=name,
